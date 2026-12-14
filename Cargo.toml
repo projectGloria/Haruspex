@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/pe-core", "src-tauri"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0-alpha.6"
+edition = "2021"
+authors = ["ResForge"]
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
