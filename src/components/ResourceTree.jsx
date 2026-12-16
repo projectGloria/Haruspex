@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronRight, ChevronDown, Search, Plus, FolderOpen } from 'lucide-react';
+import { ChevronRight, ChevronDown, Search, Plus, FolderOpen, ImagePlus } from 'lucide-react';
 
 export function keyId(key) {
   const t = key.type_id.Id !== undefined ? `id:${key.type_id.Id}` : `name:${key.type_id.Name}`;
@@ -15,6 +15,10 @@ export default function ResourceTree({
   onContextAction,
   onOpenFile,
   onAddResource,
+  onReplaceAllIcons,
+  onUpdateVscodeIcon,
+  iconActionsBusy,
+  replacingAllIcons,
   filterInputRef,
 }) {
   const [filter, setFilter] = useState('');
@@ -108,6 +112,29 @@ export default function ResourceTree({
           <FolderOpen size={13} />
         </button>
       </div>
+
+      {onReplaceAllIcons && (
+        <button
+          className="btn btn-primary replace-all-icons"
+          title="Apply one ICO or PNG to embedded icons and detected app icon files"
+          disabled={iconActionsBusy}
+          onClick={onReplaceAllIcons}
+        >
+          <ImagePlus size={14} />
+          {replacingAllIcons ? 'Replacing icons…' : 'Replace All Icons…'}
+        </button>
+      )}
+
+      {onUpdateVscodeIcon && (
+        <button
+          className="btn replace-all-icons"
+          title="Use the current EXE icon for the separate logo in VS Code’s title bar"
+          disabled={iconActionsBusy}
+          onClick={onUpdateVscodeIcon}
+        >
+          <ImagePlus size={14} /> Update VS Code In-App Logo…
+        </button>
+      )}
 
       <div style={{ flex: 1, overflowY: 'auto', padding: '4px 0' }}>
         {grouped.length === 0 ? (

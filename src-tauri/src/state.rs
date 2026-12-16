@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use pe_core::pe::{PeDocument, ResourceEntry, ResourceKey};
 use serde::{Deserialize, Serialize};
 
+use crate::app_icons::AppIconEdit;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChangeKind {
     Added,
@@ -23,10 +25,16 @@ pub struct StagedChange {
     pub new_size: Option<usize>,
 }
 
+pub struct UndoSnapshot {
+    pub resources: BTreeMap<ResourceKey, ResourceEntry>,
+    pub app_icons: Vec<AppIconEdit>,
+}
+
 pub struct AppSession {
     pub document: Option<PeDocument>,
     pub working_resources: BTreeMap<ResourceKey, ResourceEntry>,
-    pub undo_stack: Vec<BTreeMap<ResourceKey, ResourceEntry>>,
+    pub app_icons: Vec<AppIconEdit>,
+    pub undo_stack: Vec<UndoSnapshot>,
     pub launch_target: Option<String>,
     pub scan_cancel: Arc<AtomicBool>,
 }
@@ -36,6 +44,7 @@ impl AppSession {
         Self {
             document: None,
             working_resources: BTreeMap::new(),
+            app_icons: Vec::new(),
             undo_stack: Vec::new(),
             launch_target,
             scan_cancel: Arc::new(AtomicBool::new(false)),
@@ -46,7 +55,10 @@ impl AppSession {
         if self.undo_stack.len() >= 32 {
             self.undo_stack.remove(0);
         }
-        self.undo_stack.push(self.working_resources.clone());
+        self.undo_stack.push(UndoSnapshot {
+            resources: self.working_resources.clone(),
+            app_icons: self.app_icons.clone(),
+        });
     }
 
     pub fn compute_staged_changes(&self) -> Vec<StagedChange> {

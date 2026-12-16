@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
+import { confirm, open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { Download, FolderOpen, Trash2 } from 'lucide-react';
 import ResourceTree, { keyId } from '../components/ResourceTree.jsx';
 import VisualPreview from '../components/VisualPreview.jsx';
@@ -27,6 +27,8 @@ export default function InspectorView({
   const [newResType, setNewResType] = useState('10');
   const [newResName, setNewResName] = useState('1');
   const [newResLang, setNewResLang] = useState('1033');
+  const [replacingAllIcons, setReplacingAllIcons] = useState(false);
+  const [updatingVscodeIcon, setUpdatingVscodeIcon] = useState(false);
 
   const selectedEntry = doc?.resources?.find(
     (r) => selectedKey && keyId(r.key) === keyId(selectedKey)
@@ -112,6 +114,63 @@ export default function InspectorView({
     }
   };
 
+  const handleReplaceAllIcons = async () => {
+    setReplacingAllIcons(true);
+    try {
+      const filePath = await openDialog({
+        title: 'Choose a replacement icon',
+        multiple: false,
+        filters: [{ name: 'Icon or PNG', extensions: ['ico', 'png'] }],
+      });
+      if (typeof filePath !== 'string') return;
+      const detected = await invoke('detect_app_icons', { documentPath: doc.path });
+      const includeAppIcons = detected.length > 0 && await confirm(
+        `Include these in-app icon files in the same edit?\n\n${detected.map((path) => `• ${path}`).join('\n')}`,
+        { title: 'Detected In-App Icons', okLabel: 'Include App Icons', cancelLabel: 'EXE Only' },
+      );
+      const result = await invoke('stage_replace_all_icons', {
+        documentPath: doc.path,
+        filePath,
+        appIconPaths: includeAppIcons ? detected : [],
+      });
+      setDoc((current) => current?.path === doc.path ? result.document : current);
+      const appIconCount = result.document.staged_app_icons.length;
+      const groups = `${result.group_count} icon ${result.group_count === 1 ? 'group' : 'groups'}`;
+      if (appIconCount) {
+        setStatusMsg(`Staged ${groups} and ${appIconCount} app icon ${appIconCount === 1 ? 'file' : 'files'}. Save to apply.`);
+      } else {
+        setStatusMsg(result.changed
+          ? `Staged replacement across ${groups}. Save or Save As to apply.`
+          : 'The selected icons already match.');
+      }
+    } catch (e) {
+      setStatusMsg(`Icon replacement failed. ${e}`);
+    } finally {
+      setReplacingAllIcons(false);
+    }
+  };
+
+  const handleUpdateVscodeIcon = async () => {
+    setUpdatingVscodeIcon(true);
+    try {
+      const confirmed = await confirm(
+        `Use the current EXE icon for VS Code’s in-app logo? This immediately updates ${doc.vscode_ui_icon} and keeps the original as a .svg.bak file.`,
+        { title: 'Update VS Code In-App Logo', okLabel: 'Update Logo', cancelLabel: 'Cancel' },
+      );
+      if (!confirmed) return;
+      await invoke('apply_vscode_ui_icon', {
+        documentPath: doc.path,
+        iconPath: doc.vscode_ui_icon,
+        selectedKey,
+      });
+      setStatusMsg('VS Code logo updated. Use File → Exit, then reopen VS Code to see it.');
+    } catch (e) {
+      setStatusMsg(`VS Code logo update failed. ${e}`);
+    } finally {
+      setUpdatingVscodeIcon(false);
+    }
+  };
+
   const handleAddResourceSubmit = async () => {
     const filePath = await openDialog({ multiple: false });
     if (typeof filePath !== 'string') return;
@@ -134,7 +193,9 @@ export default function InspectorView({
     try {
       const snap = await invoke('save_document', { targetPath: null, options });
       setDoc(snap);
-      setStatusMsg(`Saved ${snap.path} cleanly`);
+      setStatusMsg(doc.staged_app_icons?.length
+        ? 'Saved the icons. Fully quit and reopen the app to see them.'
+        : `Saved ${snap.path} cleanly`);
     } catch (e) {
       setStatusMsg(`Save failed: ${e}`);
     }
@@ -146,7 +207,9 @@ export default function InspectorView({
     try {
       const snap = await invoke('save_document', { targetPath: dest, options });
       setDoc(snap);
-      setStatusMsg(`Saved as ${snap.path}`);
+      setStatusMsg(snap.staged_app_icons?.length
+        ? `Saved EXE copy to ${dest}. App icon files are still staged in the original bundle.`
+        : `Saved as ${snap.path}`);
     } catch (e) {
       setStatusMsg(`Save As failed: ${e}`);
     }
@@ -186,6 +249,7 @@ export default function InspectorView({
   const hasStructuredEditor =
     preview &&
     ['IconGroup', 'Version', 'Manifest', 'StringTable'].includes(preview.kind);
+  const canReplaceAllIcons = ['Pe32', 'Pe32Plus'].includes(doc.diagnostics.file_kind);
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
@@ -205,6 +269,10 @@ export default function InspectorView({
             onContextAction={handleContextAction}
             onOpenFile={onOpenFile}
             onAddResource={() => setAddModalOpen(true)}
+            onReplaceAllIcons={canReplaceAllIcons ? handleReplaceAllIcons : undefined}
+            onUpdateVscodeIcon={doc.vscode_ui_icon && !doc.staged_app_icons?.length ? handleUpdateVscodeIcon : undefined}
+            iconActionsBusy={replacingAllIcons || updatingVscodeIcon}
+            replacingAllIcons={replacingAllIcons}
             filterInputRef={filterInputRef}
           />
         </div>
@@ -293,6 +361,7 @@ export default function InspectorView({
 
       <StagedChangesDrawer
         changes={doc.staged_changes || []}
+        appIcons={doc.staged_app_icons || []}
         canUndo={doc.can_undo}
         isSigned={doc.diagnostics.is_signed}
         overlaySize={doc.diagnostics.overlay_size}

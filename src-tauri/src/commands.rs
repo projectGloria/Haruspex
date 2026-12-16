@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -10,8 +10,8 @@ use pe_core::codecs::bitmap::{rt_bitmap_to_bmp, rt_bitmap_to_png};
 use pe_core::codecs::cursor::{cursor_frame_to_png, group_cursor_to_cur};
 use pe_core::codecs::dialog::{parse_accelerator_to_rc, parse_dialog, parse_menu_to_rc, DialogTemplate};
 use pe_core::codecs::icon::{
-    find_icon_frame, group_icon_to_ico, icon_frame_to_png, parse_group_icon,
-    replace_group_icon_from_bytes,
+    build_all_icon_replacements, find_icon_frame, group_icon_to_ico, icon_frame_to_png,
+    parse_group_icon, replace_group_icon_from_bytes, PNG_MAGIC,
 };
 use pe_core::codecs::lcid::lcid_name;
 use pe_core::codecs::manifest::{parse_manifest, validate_manifest_xml, ManifestInfo};
@@ -26,7 +26,9 @@ use pe_core::scanner::{
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
+use crate::app_icons::{find_app_icons, save_with_app_icons, stage_app_icons};
 use crate::state::{SharedSession, StagedChange};
+use crate::vscode_icon::{apply_vscode_icon, find_vscode_icon};
 
 #[derive(Debug, Serialize)]
 pub struct LaunchTargetInfo {
@@ -47,10 +49,19 @@ pub struct ResourceSummaryItem {
 #[derive(Debug, Serialize)]
 pub struct DocumentSnapshot {
     pub path: String,
+    pub vscode_ui_icon: Option<String>,
+    pub staged_app_icons: Vec<PathBuf>,
     pub diagnostics: PeDiagnostics,
     pub resources: Vec<ResourceSummaryItem>,
     pub staged_changes: Vec<StagedChange>,
     pub can_undo: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BulkIconReplacement {
+    pub document: DocumentSnapshot,
+    pub group_count: usize,
+    pub changed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,9 +154,15 @@ fn build_snapshot(session: &crate::state::AppSession) -> Result<DocumentSnapshot
         .collect();
     Ok(DocumentSnapshot {
         path: doc.path.clone().unwrap_or_default(),
+        vscode_ui_icon: doc
+            .path
+            .as_deref()
+            .and_then(|path| find_vscode_icon(Path::new(path)))
+            .map(|path| path.to_string_lossy().into_owned()),
         diagnostics: doc.diagnostics.clone(),
         resources,
         staged_changes: session.compute_staged_changes(),
+        staged_app_icons: session.app_icons.iter().map(|edit| edit.relative_path.clone()).collect(),
         can_undo: !session.undo_stack.is_empty(),
     })
 }
@@ -170,6 +187,7 @@ pub fn open_file(path: String, state: State<SharedSession>) -> Result<DocumentSn
     let mut s = state.lock().unwrap();
     s.working_resources = doc.resources.clone();
     s.document = Some(doc);
+    s.app_icons.clear();
     s.undo_stack.clear();
     build_snapshot(&s)
 }
@@ -423,6 +441,97 @@ pub fn stage_replace_icon(
 }
 
 #[tauri::command]
+pub fn detect_app_icons(document_path: String, state: State<SharedSession>) -> Result<Vec<PathBuf>, String> {
+    let session = state.lock().unwrap();
+    let document = session.document.as_ref().ok_or("Open a Windows executable first")?;
+    if document.path.as_deref() != Some(document_path.as_str()) {
+        return Err("The open file changed during icon detection".into());
+    }
+    Ok(find_app_icons(Path::new(&document_path)).into_iter().collect())
+}
+
+#[tauri::command]
+pub fn stage_replace_all_icons(
+    document_path: String,
+    file_path: String,
+    app_icon_paths: Option<Vec<PathBuf>>,
+    state: State<SharedSession>,
+) -> Result<BulkIconReplacement, String> {
+    let bytes = fs::read(file_path).map_err(|e| e.to_string())?;
+    let mut session = state.lock().unwrap();
+    let document = session
+        .document
+        .as_ref()
+        .ok_or("Open a Windows executable first")?;
+    if document.path.as_deref() != Some(document_path.as_str()) {
+        return Err("The open file changed while choosing the replacement icon".into());
+    }
+    if document.header_offsets.is_none() {
+        return Err("Replacing all icons requires a Windows PE file".into());
+    }
+
+    let (mut replacements, group_count) =
+        build_all_icon_replacements(&session.working_resources, &bytes).map_err(|e| e.to_string())?;
+    let app_icon_paths = app_icon_paths.unwrap_or_default();
+    let app_icons = if app_icon_paths.is_empty() {
+        Vec::new()
+    } else {
+        let group = replacements.values().find(|entry| entry.key.type_id == ResourceId::Id(14))
+            .ok_or("No replacement icon group was generated")?;
+        let png = if bytes.starts_with(&PNG_MAGIC) && bytes.len() <= 4 * 1024 * 1024 {
+            bytes.clone()
+        } else {
+            best_icon_png(group, &replacements).map_err(|e| e.to_string())?
+        };
+        let (ico, _) = group_icon_to_ico(&group.data, group.key.lang_id, &replacements)
+            .map_err(|e| e.to_string())?;
+        stage_app_icons(Path::new(&document_path), &app_icon_paths, &png, &ico)?
+    };
+    replacements.retain(|key, entry| {
+        session
+            .working_resources
+            .get(key)
+            .is_none_or(|current| current.data != entry.data)
+    });
+    let changed = !replacements.is_empty() || session.app_icons != app_icons;
+    if changed {
+        session.push_undo();
+        session.working_resources.extend(replacements);
+        session.app_icons = app_icons;
+    }
+    Ok(BulkIconReplacement {
+        document: build_snapshot(&session)?,
+        group_count,
+        changed,
+    })
+}
+
+#[tauri::command]
+pub fn apply_vscode_ui_icon(
+    document_path: String,
+    icon_path: String,
+    selected_key: Option<ResourceKey>,
+    state: State<SharedSession>,
+) -> Result<(), String> {
+    let session = state.lock().unwrap();
+    let document = session.document.as_ref().ok_or("Open VS Code's EXE first")?;
+    if document.path.as_deref() != Some(document_path.as_str()) {
+        return Err("The open file changed while confirming the VS Code icon update".into());
+    }
+    let path = find_vscode_icon(Path::new(&document_path))
+        .filter(|path| path == Path::new(&icon_path))
+        .ok_or("The matching VS Code app icon could not be found")?;
+    let resources = &session.working_resources;
+    let group = selected_key
+        .filter(|key| key.type_id == ResourceId::Id(14))
+        .and_then(|key| resources.get(&key))
+        .or_else(|| resources.values().find(|entry| entry.key.type_id == ResourceId::Id(14)))
+        .ok_or("The opened EXE has no icon group")?;
+    let png = best_icon_png(group, resources).map_err(|e| e.to_string())?;
+    apply_vscode_icon(&path, &png).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn stage_update_version(
     key: ResourceKey,
     info: VersionInfo,
@@ -600,13 +709,31 @@ pub fn undo_staged_edit(state: State<SharedSession>) -> Result<DocumentSnapshot,
         .undo_stack
         .pop()
         .ok_or_else(|| "Nothing to undo".to_string())?;
-    s.working_resources = prev;
+    s.working_resources = prev.resources;
+    s.app_icons = prev.app_icons;
     build_snapshot(&s)
 }
 
 #[tauri::command]
 pub fn get_staged_changes(state: State<SharedSession>) -> Vec<StagedChange> {
     state.lock().unwrap().compute_staged_changes()
+}
+
+fn best_icon_png(
+    group: &ResourceEntry,
+    resources: &BTreeMap<ResourceKey, ResourceEntry>,
+) -> pe_core::Result<Vec<u8>> {
+    let entries = parse_group_icon(&group.data)?;
+    let best = entries
+        .iter()
+        .max_by_key(|entry| {
+            let width = if entry.width == 0 { 256 } else { u32::from(entry.width) };
+            let height = if entry.height == 0 { 256 } else { u32::from(entry.height) };
+            (width * height, entry.bit_count)
+        })
+        .ok_or_else(|| pe_core::PeError::Codec("Empty icon group".into()))?;
+    let frame = find_icon_frame(resources, 3, u32::from(best.n_id), group.key.lang_id)?;
+    icon_frame_to_png(frame)
 }
 
 #[tauri::command]
@@ -629,18 +756,7 @@ pub fn export_resource(
             ico
         }
         (ResourceId::Id(14), "png") => {
-            let entries = parse_group_icon(&entry.data).map_err(|e| e.to_string())?;
-            let best = entries
-                .iter()
-                .max_by_key(|e| {
-                    let w = if e.width == 0 { 256 } else { e.width as u32 };
-                    let h = if e.height == 0 { 256 } else { e.height as u32 };
-                    (w * h, e.bit_count)
-                })
-                .ok_or_else(|| "Empty icon group".to_string())?;
-            let frame = find_icon_frame(&s.working_resources, 3, best.n_id as u32, key.lang_id)
-                .map_err(|e| e.to_string())?;
-            icon_frame_to_png(frame).map_err(|e| e.to_string())?
+            best_icon_png(entry, &s.working_resources).map_err(|e| e.to_string())?
         }
         (ResourceId::Id(12), "cur") => {
             let (cur, _) = group_cursor_to_cur(&entry.data, key.lang_id, &s.working_resources)
@@ -663,6 +779,8 @@ pub fn save_document(
     state: State<SharedSession>,
 ) -> Result<DocumentSnapshot, String> {
     let mut s = state.lock().unwrap();
+    let has_resource_changes = !s.compute_staged_changes().is_empty();
+    let app_icons = s.app_icons.clone();
     let working = s.working_resources.clone();
     let doc = s
         .document
@@ -672,14 +790,37 @@ pub fn save_document(
     let dest = target_path
         .or_else(|| doc.path.clone())
         .ok_or_else(|| "No save destination specified".to_string())?;
+    let source = doc.path.as_deref().unwrap_or(&dest);
+    let copy_only = !app_icons.is_empty()
+        && dest != source
+        && !fs::canonicalize(&dest).ok().is_some_and(|path| {
+            fs::canonicalize(source).is_ok_and(|original| original == path)
+        });
+    if !app_icons.is_empty() && !copy_only && !has_resource_changes {
+        save_with_app_icons(Path::new(source), &app_icons, options.create_backup, || Ok(()))?;
+        s.app_icons.clear();
+        s.undo_stack.clear();
+        return build_snapshot(&s);
+    }
 
-    doc.resources = working;
-    let rebuilt = rebuild_pe(doc, &options).map_err(|e| e.to_string())?;
-    atomic_write_file(&dest, &rebuilt, options.create_backup).map_err(|e| e.to_string())?;
+    let original = std::mem::replace(&mut doc.resources, working);
+    let rebuilt = rebuild_pe(doc, &options);
+    doc.resources = original;
+    let rebuilt = rebuilt.map_err(|e| e.to_string())?;
+    let mut reloaded = PeDocument::from_bytes(rebuilt).map_err(|e| e.to_string())?;
+    let save_exe = || {
+        atomic_write_file(&dest, &reloaded.raw_bytes, options.create_backup).map_err(|e| e.to_string())
+    };
+    if copy_only {
+        save_exe()?;
+        return build_snapshot(&s);
+    }
+    save_with_app_icons(Path::new(&dest), &app_icons, options.create_backup, save_exe)?;
+    reloaded.path = Some(dest);
 
-    let reloaded = PeDocument::open(&dest).map_err(|e| e.to_string())?;
     s.working_resources = reloaded.resources.clone();
     s.document = Some(reloaded);
+    s.app_icons.clear();
     s.undo_stack.clear();
     build_snapshot(&s)
 }

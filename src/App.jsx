@@ -124,7 +124,9 @@ export default function App() {
             },
           });
           setDoc(snap);
-          setStatusMsg(`Saved ${snap.path}`);
+          setStatusMsg(doc.staged_app_icons?.length
+            ? 'Saved the icons. Fully quit and reopen the app to see them.'
+            : `Saved ${snap.path}`);
         } catch (err) {
           setStatusMsg(`Save failed: ${err}`);
         }
@@ -155,7 +157,7 @@ export default function App() {
         mode={mode}
         setMode={setMode}
         filePath={doc?.path}
-        dirtyCount={doc?.staged_changes?.length || 0}
+        dirtyCount={(doc?.staged_changes?.length || 0) + (doc?.staged_app_icons?.length || 0)}
         isSigned={doc?.diagnostics?.is_signed || false}
       />
 

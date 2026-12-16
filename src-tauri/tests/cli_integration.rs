@@ -24,7 +24,7 @@ fn cli_end_to_end_inspect_patch_extract_and_scan() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     fs::copy(manifest_dir.join("icons/32x32.png"), &png_path).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_resforge");
+    let bin = env!("CARGO_BIN_EXE_ResForge");
 
     // 1. inspect --json
     let out = Command::new(bin)

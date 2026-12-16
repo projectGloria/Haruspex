@@ -19,7 +19,10 @@ mod tests {
     use super::*;
     use crate::codecs::bitmap::{bmp_to_rt_bitmap, rt_bitmap_to_bmp};
     use crate::codecs::cursor::{cur_file_to_rt_frames, group_cursor_to_cur};
-    use crate::codecs::icon::{group_icon_to_ico, replace_group_icon_from_bytes, rgba_to_icon_dib};
+    use crate::codecs::icon::{
+        build_all_icon_replacements, group_icon_to_ico, icon_frame_to_png,
+        replace_group_icon_from_bytes, rgba_to_icon_dib,
+    };
     use crate::codecs::lcid::lcid_name;
     use crate::codecs::manifest::{apply_manifest_toggles, parse_manifest};
     use crate::codecs::string_table::{parse_string_table, serialize_string_table, StringTableItem};
@@ -39,6 +42,101 @@ mod tests {
         let mut buf = Cursor::new(Vec::new());
         img.write_to(&mut buf, ImageFormat::Png).unwrap();
         buf.into_inner()
+    }
+
+    #[test]
+    fn replaces_all_icon_groups_and_direct_frames_in_a_saved_pe() {
+        let rsrc = build_minimal_rsrc_section(0x2000, b"unrelated resource");
+        let overlay = b"trailing overlay";
+        let mut doc = PeDocument::from_bytes(build_minimal_pe(true, &rsrc, overlay)).unwrap();
+        // Simulate a PE with a superseded .rsrc ahead of the active resource directory.
+        let section_table = doc.header_offsets.as_ref().unwrap().section_table_offset;
+        doc.raw_bytes[section_table..section_table + 8].copy_from_slice(b".rsrc\0\0\0");
+        let mut doc = PeDocument::from_bytes(doc.raw_bytes).unwrap();
+        let unrelated = doc.resources.values().next().unwrap().clone();
+        let groups = [
+            ResourceKey {
+                type_id: ResourceId::Id(14),
+                name_id: ResourceId::Id(1),
+                lang_id: 1033,
+            },
+            ResourceKey {
+                type_id: ResourceId::Id(14),
+                name_id: ResourceId::Name("WINDOW_ICON".into()),
+                lang_id: 1033,
+            },
+            ResourceKey {
+                type_id: ResourceId::Id(14),
+                name_id: ResourceId::Name("WINDOW_ICON".into()),
+                lang_id: 1031,
+            },
+        ];
+        for key in &groups {
+            replace_group_icon_from_bytes(&mut doc.resources, key, &make_test_png(48), false)
+                .unwrap();
+        }
+
+        let direct_key = ResourceKey {
+            type_id: ResourceId::Id(3),
+            name_id: ResourceId::Id(500),
+            lang_id: 1041,
+        };
+        let mut direct = unrelated.clone();
+        direct.key = direct_key.clone();
+        direct.data = rgba_to_icon_dib(&RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 255])));
+        direct.size = direct.data.len();
+        doc.resources.insert(direct_key.clone(), direct);
+
+        let (edits, count) =
+            build_all_icon_replacements(&doc.resources, &make_test_png(64)).unwrap();
+        assert_eq!(count, groups.len());
+        doc.resources.extend(edits);
+        let saved = rebuild_pe(&doc, &SaveOptions::default()).unwrap();
+        let saved = PeDocument::from_bytes(saved).unwrap();
+        assert!(saved.diagnostics.checksum_valid);
+        assert_eq!(saved.diagnostics.sections.len(), doc.diagnostics.sections.len());
+        assert_eq!(saved.overlay_bytes(), overlay);
+        assert_eq!(saved.resources[&unrelated.key].data, unrelated.data);
+
+        let first_group = &saved.resources[&groups[0]].data;
+        assert_eq!(*first_group, saved.resources[&groups[1]].data);
+        let (ico, _) = group_icon_to_ico(first_group, groups[0].lang_id, &saved.resources).unwrap();
+        for key in &groups {
+            let (exported, frames) =
+                group_icon_to_ico(&saved.resources[key].data, key.lang_id, &saved.resources).unwrap();
+            assert_eq!(exported, ico);
+            assert_eq!(frames.len(), 7);
+        }
+        let direct_png = icon_frame_to_png(&saved.resources[&direct_key].data).unwrap();
+        let direct = image::load_from_memory(&direct_png).unwrap().to_rgba8();
+        assert_eq!(direct.dimensions(), (16, 16));
+        assert_eq!(direct.get_pixel(0, 0), &Rgba([0x22, 0xD3, 0xEE, 0xFF]));
+
+        let (repeated, _) = build_all_icon_replacements(&saved.resources, &ico).unwrap();
+        for (key, entry) in repeated {
+            assert_eq!(saved.resources[&key].data, entry.data);
+        }
+    }
+
+    #[test]
+    fn adds_a_default_icon_group_to_a_pe_without_icons() {
+        let mut doc = PeDocument::from_bytes(build_minimal_pe(true, &[], &[])).unwrap();
+        assert!(build_all_icon_replacements(&doc.resources, &[0, 0, 1, 0, 0, 0]).is_err());
+        assert!(doc.resources.is_empty());
+
+        let (edits, count) = build_all_icon_replacements(&doc.resources, &make_test_png(32)).unwrap();
+        assert_eq!(count, 1);
+        doc.resources.extend(edits);
+        let rebuilt = rebuild_pe(&doc, &SaveOptions::default()).unwrap();
+        let rebuilt = PeDocument::from_bytes(rebuilt).unwrap();
+        let key = ResourceKey {
+            type_id: ResourceId::Id(14),
+            name_id: ResourceId::Id(1),
+            lang_id: 0,
+        };
+        let (_, frames) =
+            group_icon_to_ico(&rebuilt.resources[&key].data, 0, &rebuilt.resources).unwrap();
+        assert_eq!(frames.len(), 7);
     }
 
     #[test]

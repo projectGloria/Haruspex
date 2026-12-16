@@ -269,21 +269,20 @@ pub fn rebuild_pe(doc: &PeDocument, opts: &SaveOptions) -> Result<Vec<u8>> {
     };
 
     let sections = &doc.diagnostics.sections;
-    let rsrc_idx = sections
-        .iter()
-        .position(|s| s.name == ".rsrc")
-        .or_else(|| {
-            doc.diagnostics
-                .data_directories
-                .get(DIR_RESOURCE)
-                .filter(|d| d.virtual_address > 0)
-                .and_then(|d| {
-                    sections.iter().position(|s| {
-                        d.virtual_address >= s.virtual_address
-                            && d.virtual_address < s.virtual_address + s.virtual_size.max(s.size_of_raw_data)
-                    })
-                })
-        });
+    // An earlier rebuild can leave an inactive .rsrc before the current one.
+    let rsrc_idx = doc
+        .diagnostics
+        .data_directories
+        .get(DIR_RESOURCE)
+        .filter(|d| d.virtual_address > 0 && d.size > 0)
+        .and_then(|d| {
+            sections.iter().position(|s| {
+                let span = s.virtual_size.max(s.size_of_raw_data);
+                d.virtual_address >= s.virtual_address
+                    && d.virtual_address < s.virtual_address.saturating_add(span)
+            })
+        })
+        .or_else(|| sections.iter().position(|s| s.name == ".rsrc"));
 
     let last_idx = sections.len().saturating_sub(1);
     let can_resize_in_place = match rsrc_idx {

@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_icons;
 mod cli;
 mod commands;
 mod state;
+mod vscode_icon;
 
 use std::sync::Mutex;
 
@@ -65,6 +67,9 @@ fn main() {
             commands::get_resource_hex_slice,
             commands::search_resource_bytes,
             commands::stage_replace_icon,
+            commands::stage_replace_all_icons,
+            commands::detect_app_icons,
+            commands::apply_vscode_ui_icon,
             commands::stage_update_version,
             commands::stage_update_manifest,
             commands::stage_update_string_table,

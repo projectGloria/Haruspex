@@ -2968,6 +2968,7 @@ version = "0.1.0-alpha.6"
 dependencies = [
  "base64 0.22.1",
  "clap",
+ "dom_query 0.28.0",
  "pe-core",
  "serde",
  "serde_json",

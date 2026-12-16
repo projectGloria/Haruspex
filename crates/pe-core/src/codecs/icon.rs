@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 
 use image::imageops::FilterType;
@@ -181,37 +181,14 @@ pub fn icon_frame_to_png(frame: &[u8]) -> Result<Vec<u8>> {
 
 /// Builds `RT_GROUP_ICON` + `RT_ICON` payloads from either `.ico` bytes or `.png` bytes
 /// (with optional mipmap generation for `.png`). Also garbage-collects orphaned `RT_ICON` IDs
-/// if `old_group_data` is provided and not referenced by other groups.
+/// from the old group when those IDs are no longer referenced.
 pub fn replace_group_icon_from_bytes(
     resources: &mut BTreeMap<ResourceKey, ResourceEntry>,
     group_key: &ResourceKey,
     input_bytes: &[u8],
     generate_mipmaps: bool,
 ) -> Result<()> {
-    let frames: Vec<(u8, u8, u8, u16, u16, Vec<u8>)> = if input_bytes.len() >= 8 && input_bytes[0..8] == PNG_MAGIC {
-        let img = image::load_from_memory_with_format(input_bytes, ImageFormat::Png)
-            .map_err(|e| PeError::Codec(format!("Invalid PNG input: {e}")))?;
-        if generate_mipmaps {
-            build_png_mipmaps(&img)?
-        } else {
-            let w = img.width().min(256);
-            let h = img.height().min(256);
-            let wb = if w >= 256 { 0 } else { w as u8 };
-            let hb = if h >= 256 { 0 } else { h as u8 };
-            if w >= 256 || h >= 256 {
-                vec![(wb, hb, 0, 1, 32, input_bytes.to_vec())]
-            } else {
-                let dib = rgba_to_icon_dib(&img.to_rgba8());
-                vec![(wb, hb, 0, 1, 32, dib)]
-            }
-        }
-    } else if input_bytes.len() >= 6 && input_bytes[0..4] == [0, 0, 1, 0] {
-        parse_ico_file(input_bytes)?
-    } else {
-        return Err(PeError::Codec(
-            "Icon replacement requires a valid .ico or .png file".into(),
-        ));
-    };
+    let frames = decode_replacement_frames(input_bytes, generate_mipmaps)?;
 
     // Collect old icon IDs from the target group (if it exists)
     let old_ids: Vec<u16> = resources
@@ -246,116 +223,285 @@ pub fn replace_group_icon_from_bytes(
         }
     }
 
-    // Determine currently used RT_ICON IDs to allocate fresh IDs
-    let mut used_ids: HashSet<u16> = HashSet::new();
-    for k in resources.keys() {
-        if k.type_id == ResourceId::Id(3) {
-            if let ResourceId::Id(id) = k.name_id {
-                if id <= u16::MAX as u32 {
-                    used_ids.insert(id as u16);
-                }
-            }
-        }
-    }
-
-    let mut next_id: u16 = 1;
-    let mut group_buf = Vec::with_capacity(6 + frames.len() * 14);
-    group_buf.extend_from_slice(&0u16.to_le_bytes());
-    group_buf.extend_from_slice(&1u16.to_le_bytes());
-    group_buf.extend_from_slice(&(frames.len() as u16).to_le_bytes());
-
-    for (w, h, color_cnt, planes, bpp, payload) in frames {
-        while used_ids.contains(&next_id) {
-            next_id = next_id.checked_add(1).ok_or_else(|| {
-                PeError::Codec("Exhausted 16-bit RT_ICON IDs".into())
-            })?;
-        }
-        let alloc_id = next_id;
-        used_ids.insert(alloc_id);
-
-        group_buf.push(w);
-        group_buf.push(h);
-        group_buf.push(color_cnt);
-        group_buf.push(0);
-        group_buf.extend_from_slice(&planes.to_le_bytes());
-        group_buf.extend_from_slice(&bpp.to_le_bytes());
-        group_buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        group_buf.extend_from_slice(&alloc_id.to_le_bytes());
-
-        let icon_key = ResourceKey {
+    let used_ids: HashSet<_> = resources
+        .keys()
+        .filter_map(|key| match (&key.type_id, &key.name_id) {
+            (ResourceId::Id(3), ResourceId::Id(id)) => u16::try_from(*id).ok(),
+            _ => None,
+        })
+        .collect();
+    let mut free_ids = 1..=u16::MAX;
+    let mut group_buf = group_icon_header(frames.len());
+    for frame in frames {
+        let id = free_ids
+            .find(|id| !used_ids.contains(id))
+            .ok_or_else(icon_id_exhausted)?;
+        append_group_icon_frame(&mut group_buf, id, &frame);
+        let key = ResourceKey {
             type_id: ResourceId::Id(3),
-            name_id: ResourceId::Id(alloc_id as u32),
+            name_id: ResourceId::Id(u32::from(id)),
             lang_id: group_key.lang_id,
         };
-        resources.insert(
-            icon_key.clone(),
-            ResourceEntry {
-                key: icon_key,
-                type_label: "RT_ICON".into(),
-                name_label: alloc_id.to_string(),
-                lang_label: crate::codecs::lcid::lcid_name(group_key.lang_id).into(),
-                data_rva: 0,
-                file_offset: 0,
-                size: payload.len(),
-                codepage: 0,
-                data: payload,
-            },
-        );
+        resources.insert(key.clone(), icon_resource(key, frame.data));
     }
-
     resources.insert(
         group_key.clone(),
-        ResourceEntry {
-            key: group_key.clone(),
-            type_label: "RT_GROUP_ICON".into(),
-            name_label: group_key.name_id.display_label(),
-            lang_label: crate::codecs::lcid::lcid_name(group_key.lang_id).into(),
-            data_rva: 0,
-            file_offset: 0,
-            size: group_buf.len(),
-            codepage: 0,
-            data: group_buf,
-        },
+        icon_resource(group_key.clone(), group_buf),
     );
-
     Ok(())
 }
 
-fn parse_ico_file(ico: &[u8]) -> Result<Vec<(u8, u8, u8, u16, u16, Vec<u8>)>> {
+struct IconFrame {
+    width: u8,
+    height: u8,
+    color_count: u8,
+    planes: u16,
+    bpp: u16,
+    data: Vec<u8>,
+}
+
+/// Builds one batch of Win32 icon edits while retaining all existing icon keys.
+/// Groups share a set of frames within each language, and direct RT_ICON
+/// lookups keep working with the closest replacement size.
+pub fn build_all_icon_replacements(
+    resources: &BTreeMap<ResourceKey, ResourceEntry>,
+    input_bytes: &[u8],
+) -> Result<(BTreeMap<ResourceKey, ResourceEntry>, usize)> {
+    let frames = decode_replacement_frames(input_bytes, true)?;
+    let mut groups: Vec<_> = resources
+        .keys()
+        .filter(|key| key.type_id == ResourceId::Id(14))
+        .cloned()
+        .collect();
+    if groups.is_empty() {
+        groups.push(ResourceKey {
+            type_id: ResourceId::Id(14),
+            name_id: ResourceId::Id(1),
+            lang_id: 0,
+        });
+    }
+
+    let mut replacements = BTreeMap::new();
+    let mut used_ids = HashSet::new();
+    let mut group_frame_ids = BTreeMap::new();
+    for group in &groups {
+        group_frame_ids
+            .entry(group.lang_id)
+            .or_insert_with(|| vec![None; frames.len()]);
+    }
+
+    for (key, entry) in resources {
+        if key.type_id != ResourceId::Id(3) {
+            continue;
+        }
+        let (width, height) = icon_dimensions(&entry.data).unwrap_or((32, 32));
+        let frame_index = frames
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, frame)| {
+                let dimension = |dim| if dim == 0 { 256 } else { u32::from(dim) };
+                (
+                    frame.data != entry.data,
+                    u64::from(dimension(frame.width).abs_diff(width))
+                        + u64::from(dimension(frame.height).abs_diff(height)),
+                )
+            })
+            .map(|(index, _)| index)
+            .expect("decoded icon has at least one frame");
+
+        if let ResourceId::Id(id @ 1..=65535) = key.name_id {
+            let id = id as u16;
+            used_ids.insert((key.lang_id, id));
+            if let Some(ids) = group_frame_ids.get_mut(&key.lang_id) {
+                ids[frame_index].get_or_insert(id);
+            }
+        }
+
+        let mut replacement = entry.clone();
+        replacement.data.clone_from(&frames[frame_index].data);
+        replacement.size = replacement.data.len();
+        replacements.insert(key.clone(), replacement);
+    }
+
+    let mut group_data = BTreeMap::new();
+    for (lang_id, ids) in group_frame_ids {
+        let mut ids_by_payload: HashMap<&[u8], u16> = frames
+            .iter()
+            .zip(&ids)
+            .filter_map(|(frame, id)| id.map(|id| (frame.data.as_slice(), id)))
+            .collect();
+        let mut free_ids = 1..=u16::MAX;
+        let mut data = group_icon_header(frames.len());
+        for (frame, id) in frames.iter().zip(ids) {
+            let id = match id.or_else(|| ids_by_payload.get(frame.data.as_slice()).copied()) {
+                Some(id) => id,
+                None => {
+                    let id = free_ids
+                        .find(|id| !used_ids.contains(&(lang_id, *id)))
+                        .ok_or_else(icon_id_exhausted)?;
+                    let key = ResourceKey {
+                        type_id: ResourceId::Id(3),
+                        name_id: ResourceId::Id(u32::from(id)),
+                        lang_id,
+                    };
+                    replacements.insert(key.clone(), icon_resource(key, frame.data.clone()));
+                    ids_by_payload.insert(frame.data.as_slice(), id);
+                    id
+                }
+            };
+            append_group_icon_frame(&mut data, id, frame);
+        }
+        group_data.insert(lang_id, data);
+    }
+    for key in &groups {
+        let data = group_data[&key.lang_id].clone();
+        replacements.insert(key.clone(), icon_resource(key.clone(), data));
+    }
+
+    Ok((replacements, groups.len()))
+}
+
+fn icon_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.starts_with(&PNG_MAGIC) {
+        let width = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
+        let height = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
+        return Some((width, height));
+    }
+    if read_u32_le(data, 0).ok()? == 12 {
+        let width = u32::from(read_u16_le(data, 4).ok()?);
+        let height = u32::from(read_u16_le(data, 6).ok()?) / 2;
+        return Some((width, height));
+    }
+    let width = read_u32_le(data, 4).ok()?.cast_signed().unsigned_abs();
+    let height = read_u32_le(data, 8).ok()?.cast_signed().unsigned_abs() / 2;
+    Some((width, height))
+}
+
+fn decode_replacement_frames(input_bytes: &[u8], generate_mipmaps: bool) -> Result<Vec<IconFrame>> {
+    if input_bytes.starts_with(&PNG_MAGIC) {
+        let img = image::load_from_memory_with_format(input_bytes, ImageFormat::Png)
+            .map_err(|e| PeError::Codec(format!("Invalid PNG input: {e}")))?;
+        if generate_mipmaps {
+            build_png_mipmaps(&img)
+        } else {
+            let w = img.width().min(256);
+            let h = img.height().min(256);
+            let wb = if w >= 256 { 0 } else { w as u8 };
+            let hb = if h >= 256 { 0 } else { h as u8 };
+            let data = if w >= 256 || h >= 256 {
+                input_bytes.to_vec()
+            } else {
+                rgba_to_icon_dib(&img.to_rgba8())
+            };
+            Ok(vec![IconFrame {
+                width: wb,
+                height: hb,
+                color_count: 0,
+                planes: 1,
+                bpp: 32,
+                data,
+            }])
+        }
+    } else if input_bytes.len() >= 6 && input_bytes[0..4] == [0, 0, 1, 0] {
+        parse_ico_file(input_bytes)
+    } else {
+        Err(PeError::Codec(
+            "Icon replacement requires a valid .ico or .png file".into(),
+        ))
+    }
+}
+
+fn icon_id_exhausted() -> PeError {
+    PeError::Codec("Exhausted 16-bit RT_ICON IDs".into())
+}
+
+fn group_icon_header(frame_count: usize) -> Vec<u8> {
+    let mut group_buf = Vec::with_capacity(6 + frame_count * 14);
+    group_buf.extend_from_slice(&0u16.to_le_bytes());
+    group_buf.extend_from_slice(&1u16.to_le_bytes());
+    group_buf.extend_from_slice(&(frame_count as u16).to_le_bytes());
+    group_buf
+}
+
+fn append_group_icon_frame(group: &mut Vec<u8>, id: u16, frame: &IconFrame) {
+    group.extend_from_slice(&[frame.width, frame.height, frame.color_count, 0]);
+    group.extend_from_slice(&frame.planes.to_le_bytes());
+    group.extend_from_slice(&frame.bpp.to_le_bytes());
+    group.extend_from_slice(&(frame.data.len() as u32).to_le_bytes());
+    group.extend_from_slice(&id.to_le_bytes());
+}
+
+fn icon_resource(key: ResourceKey, data: Vec<u8>) -> ResourceEntry {
+    let type_label = if key.type_id == ResourceId::Id(3) {
+        "RT_ICON"
+    } else {
+        "RT_GROUP_ICON"
+    };
+    ResourceEntry {
+        name_label: key.name_id.display_label(),
+        lang_label: crate::codecs::lcid::lcid_name(key.lang_id).into(),
+        key,
+        type_label: type_label.into(),
+        data_rva: 0,
+        file_offset: 0,
+        size: data.len(),
+        codepage: 0,
+        data,
+    }
+}
+
+fn parse_ico_file(ico: &[u8]) -> Result<Vec<IconFrame>> {
     let count = read_u16_le(ico, 4)? as usize;
+    if count == 0 {
+        return Err(PeError::Codec("The ICO file has no frames".into()));
+    }
+    let directory_end = 6 + count * 16;
+    slice_checked(ico, 0, directory_end)?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = 6 + i * 16;
         let e = slice_checked(ico, off, 16)?;
-        let w = e[0];
-        let h = e[1];
-        let cc = e[2];
-        let planes = u16::from_le_bytes([e[4], e[5]]);
-        let bpp = u16::from_le_bytes([e[6], e[7]]);
         let size = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as usize;
         let img_off = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as usize;
-        let payload = slice_checked(ico, img_off, size)?.to_vec();
-        out.push((w, h, cc, planes, bpp, payload));
+        if size == 0 || img_off < directory_end {
+            return Err(PeError::Codec("Invalid ICO frame location".into()));
+        }
+        let data = slice_checked(ico, img_off, size)?.to_vec();
+        out.push(IconFrame {
+            width: e[0],
+            height: e[1],
+            color_count: e[2],
+            planes: u16::from_le_bytes([e[4], e[5]]),
+            bpp: u16::from_le_bytes([e[6], e[7]]),
+            data,
+        });
     }
     Ok(out)
 }
 
-fn build_png_mipmaps(img: &DynamicImage) -> Result<Vec<(u8, u8, u8, u16, u16, Vec<u8>)>> {
+fn build_png_mipmaps(img: &DynamicImage) -> Result<Vec<IconFrame>> {
     let sizes = [16u32, 24, 32, 48, 64, 128, 256];
     let mut out = Vec::with_capacity(sizes.len());
     for &sz in &sizes {
         let resized = img.resize_exact(sz, sz, FilterType::Lanczos3);
         let wb = if sz >= 256 { 0 } else { sz as u8 };
-        if sz >= 256 {
+        let data = if sz >= 256 {
             let mut png = Cursor::new(Vec::new());
             resized
                 .write_to(&mut png, ImageFormat::Png)
                 .map_err(|e| PeError::Codec(format!("PNG encode failed: {e}")))?;
-            out.push((wb, wb, 0, 1, 32, png.into_inner()));
+            png.into_inner()
         } else {
-            let dib = rgba_to_icon_dib(&resized.to_rgba8());
-            out.push((wb, wb, 0, 1, 32, dib));
-        }
+            rgba_to_icon_dib(&resized.to_rgba8())
+        };
+        out.push(IconFrame {
+            width: wb,
+            height: wb,
+            color_count: 0,
+            planes: 1,
+            bpp: 32,
+            data,
+        });
     }
     Ok(out)
 }
